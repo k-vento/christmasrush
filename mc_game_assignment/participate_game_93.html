@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Present Rush</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: #0f2a22; color: #1b2a2f; font-family: system-ui, sans-serif; }
+  header { flex: none; display: flex; justify-content: space-between; align-items: center; padding: 8px 16px; color: #f4f8fb; }
+  h1 { margin: 0; font-family: Georgia, serif; font-size: 1.4rem; }
+  #hdr { display: flex; gap: 12px; align-items: center; font-size: .9rem; }
+  button { font: inherit; padding: 8px 14px; border: 0; border-radius: 6px; background: #b3202a; color: #fff; font-weight: 600; cursor: pointer; }
+  button:hover:not(:disabled) { background: #961a23; }
+  button:disabled { background: #8a9; cursor: default; }
+  button.ghost { background: #e3ecf2; color: #1b2a2f; }
+  main { flex: 1; min-height: 0; display: flex; gap: 12px; padding: 0 12px 12px; }
+  /* the canvas fills whatever room is left, so the page never scrolls */
+  .stage { flex: 1; min-width: 0; min-height: 0; background: #0b1a3a; border-radius: 10px; overflow: hidden; }
+  canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  aside { width: 320px; flex: none; min-height: 0; background: #f4f8fb; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  #phase { font-family: Georgia, serif; font-size: 1.3rem; font-weight: 700; color: #0f3d2e; }
+  #help { font-size: .9rem; color: #3b4b52; line-height: 1.4; }
+  h2 { margin: 0; font-size: .8rem; letter-spacing: .08em; text-transform: uppercase; color: #6a7b82; }
+  #board { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+  .row { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; align-items: center; padding: 5px 8px; background: #fff; border-radius: 6px; font-size: .92rem; }
+  .row.you { outline: 2px solid #f2b632; }
+  .row.off { opacity: .5; }
+  .chip { width: 12px; height: 12px; border-radius: 50%; }
+  .sc { font-weight: 700; }
+  @media (max-width: 820px) { main { flex-direction: column; } aside { width: auto; flex: 0 0 40%; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎁 Present Rush</h1>
+  <div id="hdr"><span id="status">Connecting…</span><span>Signed in as <b id="me"></b></span><button class="ghost" id="logout">Sign out</button></div>
+</header>
+<main>
+  <div class="stage"><canvas id="game" width="800" height="600"></canvas></div>
+  <aside>
+    <div id="phase">Lobby</div>
+    <div id="help"></div>
+    <div id="btns"></div>
+    <h2>Leaderboard</h2>
+    <div id="board"></div>
+  </aside>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+(() => {
+  // ------------------------------------------------------------
+  //  Present Rush - the browser side (drawing + controls)
+  // ------------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+  const socket = io();                      // connects back to the server that sent us this page
+  const VW = 800, VH = 600;                 // the canvas is always 800x600 "game pixels"
+  const cv = $('game'), ctx = cv.getContext('2d');
+
+  let S = null;            // latest lobby/race info from the server
+  let course = null;       // the mountain: obstacles + presents
+  let live = {};           // everybody's latest score (from snapshots)
+  const me = { x: 400, y: 0, vx: 0, vy: 0, crash: 0, invul: 0, finished: false, name: '' };
+  const others = new Map();                  // the other players' dots
+  const taken = new Set();                   // presents somebody already grabbed
+  const keys = { left: false, right: false };
+  let cam = 0;                               // camera: how far down the mountain we're looking
+  let cdAt = 0, cdMs = 0, rlAt = 0, rlMs = 0, goAt = -9999;   // timers for countdown / race clock / "GO!" flash
+
+  // each player gets their own color, made from their name (so it's the same on everyone's screen)
+  const hue = (n) => { let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+  const colOf = (n) => `hsl(${hue(n)} 75% 50%)`;
+  // fake "random" that always gives the same answer for the same inputs (for the snow sparkles)
+  const h2 = (x, y) => { const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return n - Math.floor(n); };
+
+  // ---------- talking to the server ----------
+  socket.on('connect', () => { $('status').textContent = 'Connected'; });
+  socket.on('disconnect', () => { $('status').textContent = 'Disconnected…'; });
+  socket.on('unauthorized', () => (location.href = '/login'));   // not logged in -> go log in
+
+  socket.on('state', (s) => {
+    if (s.phase === 'racing' && (!S || S.phase !== 'racing')) goAt = performance.now();   // flash "GO!"
+    S = s; me.name = s.you.name; $('me').textContent = me.name;
+    cdAt = rlAt = performance.now(); cdMs = s.countdownMs; rlMs = s.raceMsLeft;
+    if (s.phase === 'lobby') { course = null; live = {}; others.clear(); }
+    renderPanel();
+  });
+
+  // a new race is starting: here's the mountain
+  socket.on('course', (c) => {
+    course = c; live = {}; others.clear(); taken.clear();
+    Object.assign(me, { x: c.startX, y: 0, vx: 0, vy: 0, crash: 0, invul: 0, finished: false });
+    cam = -230;
+  });
+
+  // everybody's positions + scores, ~15 times a second
+  socket.on('snap', (m) => {
+    m.p.forEach((q) => {
+      live[q.n] = q;
+      if (q.n === me.name) return;           // we already know where WE are
+      const o = others.get(q.n);
+      if (o) { o.tx = q.x; o.ty = q.y; } else others.set(q.n, { x: q.x, y: q.y, tx: q.x, ty: q.y });
+    });
+  });
+
+  // someone grabbed a present -> it disappears for everybody
+  socket.on('claimed', (m) => taken.add(m.id));
+
+  // ---------- controls (just left and right!) ----------
+  addEventListener('keydown', (e) => {
+    if (['ArrowLeft', 'a', 'A'].includes(e.key)) keys.left = true;
+    else if (['ArrowRight', 'd', 'D'].includes(e.key)) keys.right = true;
+    else return;
+    e.preventDefault();                      // stop the arrows from scrolling the page
+  });
+  addEventListener('keyup', (e) => {
+    if (['ArrowLeft', 'a', 'A'].includes(e.key)) keys.left = false;
+    if (['ArrowRight', 'd', 'D'].includes(e.key)) keys.right = false;
+  });
+  $('logout').onclick = async () => { await fetch('/logout', { method: 'POST' }); location.href = '/login'; };
+
+  const racingNow = () => S && course && S.phase === 'racing' && S.you.inRace && !me.finished;
+
+  // ---------- game loop: move stuff ----------
+  let last = performance.now(), posTimer = 0;
+  function step(dt) {
+    // other dots glide toward their latest position so they don't look choppy
+    others.forEach((o) => { const k = Math.min(1, dt * 12); o.x += (o.tx - o.x) * k; o.y += (o.ty - o.y) * k; });
+    if (!S || !course) return;
+
+    if (racingNow()) {
+      // steering: ease toward left/right speed
+      const dir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+      me.vx += (dir * 320 - me.vx) * Math.min(1, dt * 6);
+      me.x = Math.min(705, Math.max(95, me.x + me.vx * dt));       // stay between the forests
+
+      // downhill speed: gets faster the further you go, slow when crashed
+      const base = 330 + 120 * Math.min(1, me.y / course.L);
+      me.vy += ((me.crash > 0 ? base * 0.35 : base) - me.vy) * Math.min(1, dt * 5);
+      me.y += me.vy * dt;
+      me.crash = Math.max(0, me.crash - dt);
+      me.invul = Math.max(0, me.invul - dt);
+
+      // bonk! (you get a bit of invincibility after a crash so you don't get stuck on one tree)
+      if (me.invul <= 0) {
+        for (const o of course.obstacles) {
+          if (Math.abs(o.y - me.y) > 60) continue;
+          if (Math.hypot(o.x - me.x, o.y - me.y) < (o.t === 'tree' ? 32 : 27)) {
+            me.crash = 1; me.invul = 1.6; me.vx = (me.x < o.x ? -1 : 1) * 180;
+            break;
+          }
+        }
+      }
+      // drive over a present -> ask the server for it (server says yes to the first person only)
+      for (const p of course.presents)
+        if (!taken.has(p.id) && Math.hypot(p.x - me.x, p.y - me.y) < 28) socket.emit('grab', { id: p.id });
+
+      // made it to the bottom!
+      if (me.y >= course.L) { me.finished = true; socket.emit('finish'); }
+
+      // tell the server where we are (about 15 times a second)
+      posTimer += dt;
+      if (posTimer > 0.066) { posTimer = 0; socket.emit('pos', { x: me.x, y: me.y }); }
+    }
+    if (me.finished && S.phase === 'racing') {                    // coast to a stop after finishing
+      me.vy *= Math.pow(0.08, dt);
+      me.y = Math.min(course.L + 260, me.y + me.vy * dt);
+    }
+    cam += (Math.max(-120, me.y - 230) - cam) * Math.min(1, dt * 8);   // camera follows you, smoothly
+  }
+
+  // ---------- drawing helpers ----------
+  const BOX_COLS = ['#d33a3a', '#2f8f5b', '#3b7dd8', '#e0a800'];
+
+  // a little present
+  function box(x, y, s, col) {
+    ctx.fillStyle = col; ctx.fillRect(x - 9 * s, y - 8 * s, 18 * s, 16 * s);
+    ctx.fillStyle = '#fff'; ctx.fillRect(x - 1.5 * s, y - 8 * s, 3 * s, 16 * s); ctx.fillRect(x - 9 * s, y - 1.5 * s, 18 * s, 3 * s);
+  }
+  // a pine tree = trunk + 3 green triangles (+ snow on top if snow=true)
+  function pine(x, y, s, snow) {
+    ctx.fillStyle = '#5a3a22'; ctx.fillRect(x - 3 * s, y + 8 * s, 6 * s, 9 * s);
+    [[14, 22], [2, 19], [-10, 15]].forEach(([dy, hw], i) => {
+      ctx.fillStyle = i % 2 ? '#1f7a4d' : '#176a41';
+      ctx.beginPath(); ctx.moveTo(x - hw * s, y + dy * s + 8 * s); ctx.lineTo(x + hw * s, y + dy * s + 8 * s);
+      ctx.lineTo(x, y + dy * s - 14 * s); ctx.closePath(); ctx.fill();
+      if (snow) {
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(x - hw * .5 * s, y + dy * s - 3 * s);
+        ctx.lineTo(x + hw * .5 * s, y + dy * s - 3 * s); ctx.lineTo(x, y + dy * s - 14 * s); ctx.fill();
+      }
+    });
+  }
+  function drawRock(o, sy) {
+    ctx.fillStyle = '#7b8794'; ctx.beginPath(); ctx.ellipse(o.x, sy, 18, 13, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.ellipse(o.x - 3, sy - 6, 11, 5, 0, 0, 7); ctx.fill();   // snow on top
+  }
+  // a player = a colored dot with a name under it
+  function drawDot(x, y, name, isMe, blink) {
+    ctx.globalAlpha = blink ? 0.45 : 1;
+    ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.beginPath(); ctx.ellipse(x + 2, y + 10, 14, 7, 0, 0, 7); ctx.fill();   // shadow
+    ctx.fillStyle = colOf(name); ctx.beginPath(); ctx.arc(x, y, 14, 0, 7); ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = isMe ? '#ffd66b' : '#fff'; ctx.stroke();                                // gold ring = you
+    ctx.globalAlpha = 1;
+    ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
+    const w = ctx.measureText(name).width + 10;
+    ctx.fillStyle = 'rgba(11,26,58,.7)'; ctx.beginPath(); ctx.roundRect(x - w / 2, y + 20, w, 16, 8); ctx.fill();
+    ctx.fillStyle = isMe ? '#ffd66b' : '#fff'; ctx.fillText(name, x, y + 32);
+  }
+
+  // ---------- drawing the whole scene ----------
+  function drawWorld(t) {
+    ctx.fillStyle = '#eaf4fb'; ctx.fillRect(0, 0, VW, VH);        // snowy ground
+
+    // snow sparkles (they scroll with the mountain so you can feel the speed)
+    const gs = 70;
+    for (let gy = Math.floor(cam / gs) - 1; gy <= Math.ceil((cam + VH) / gs) + 1; gy++)
+      for (let gx = 0; gx < 12; gx++) {
+        const r = h2(gx, gy);
+        if (r >= 0.55) continue;
+        ctx.fillStyle = r < 0.25 ? '#cfe3f2' : '#fff';
+        ctx.fillRect(gx * gs + h2(gy, gx) * gs, gy * gs - cam + h2(gx + 9, gy) * gs, r < 0.25 ? 14 : 4, r < 0.25 ? 3 : 4);
+      }
+
+    // forests along both sides
+    ctx.fillStyle = '#d6e6f2'; ctx.fillRect(0, 0, 80, VH); ctx.fillRect(720, 0, 80, VH);
+    for (let gy = Math.floor((cam - 30) / 52); gy < (cam + VH + 30) / 52; gy++) {
+      pine(14 + h2(gy, 1) * 36, gy * 52 - cam, 0.9, false);
+      pine(756 - h2(gy, 2) * 36, gy * 52 - cam + 20, 0.9, false);
+    }
+
+    // finish line
+    const fy = course.L - cam;
+    if (fy > -60 && fy < VH + 40) {
+      for (let i = 0; i < 30; i++) {
+        ctx.fillStyle = i % 2 ? '#222' : '#fff'; ctx.fillRect(80 + i * 21.3, fy, 21.3, 12);
+        ctx.fillStyle = i % 2 ? '#fff' : '#222'; ctx.fillRect(80 + i * 21.3, fy + 12, 21.3, 12);
+      }
+      ctx.fillStyle = '#b3202a'; ctx.font = 'bold 24px Georgia'; ctx.textAlign = 'center';
+      ctx.fillText('🏁 FINISH', 400, fy - 10);
+    }
+
+    // only draw stuff that's actually on screen
+    const onScreen = (y) => y - cam > -80 && y - cam < VH + 80;
+    course.presents.forEach((p) => {
+      if (!taken.has(p.id) && onScreen(p.y)) box(p.x, p.y - cam + Math.sin(t / 220 + p.id) * 2.5, 1.1, BOX_COLS[p.id % 4]);
+    });
+    course.obstacles.forEach((o) => {
+      if (!onScreen(o.y)) return;
+      if (o.t === 'tree') pine(o.x, o.y - cam, 1.15, true); else drawRock(o, o.y - cam);
+    });
+
+    // dots: other players first, then you on top
+    others.forEach((o, n) => { if (onScreen(o.y)) drawDot(o.x, o.y - cam, n, false, false); });
+    drawDot(me.x, me.y - cam, me.name, true, me.invul > 0 && Math.sin(t / 60) > 0);   // blinks while invincible
+  }
+
+  // a little rounded label (for the HUD)
+  function pill(text, x, y, color) {
+    ctx.font = 'bold 17px system-ui'; ctx.textAlign = 'left';
+    const w = ctx.measureText(text).width + 18;
+    ctx.fillStyle = 'rgba(11,26,58,.75)'; ctx.beginPath(); ctx.roundRect(x, y, w, 30, 10); ctx.fill();
+    ctx.fillStyle = color; ctx.fillText(text, x + 9, y + 21);
+  }
+  function bigText(text, y, color) {
+    ctx.font = 'bold 100px Georgia'; ctx.textAlign = 'center'; ctx.lineWidth = 8; ctx.strokeStyle = '#fff';
+    ctx.strokeText(text, 400, y); ctx.fillStyle = color; ctx.fillText(text, 400, y);
+  }
+
+  // the stuff on top of the game: your presents, timer, progress bar, countdown
+  function drawHUD(now) {
+    pill(`🎁 ${(live[me.name] || {}).sc || 0}`, 12, 38, '#fff');
+    if (S.phase === 'racing') pill(`⏱ ${Math.ceil(Math.max(0, rlMs - (now - rlAt)) / 1000)}s`, VW - 90, 38, '#ffd66b');
+
+    // progress bar along the top: one dot per player, finish flag on the right
+    const bx = 120, bw = 560;
+    ctx.fillStyle = 'rgba(11,26,58,.6)'; ctx.beginPath(); ctx.roundRect(bx - 6, 10, bw + 12, 18, 9); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.fillRect(bx, 17, bw, 4);
+    ctx.font = '14px system-ui'; ctx.textAlign = 'center'; ctx.fillText('🏁', bx + bw + 2, 26);
+    const dot = (n, y, big) => {
+      ctx.fillStyle = colOf(n); ctx.beginPath();
+      ctx.arc(bx + Math.min(1, Math.max(0, y / course.L)) * bw, 19, big ? 7 : 5, 0, 7); ctx.fill();
+    };
+    others.forEach((o, n) => dot(n, o.y, false));
+    dot(me.name, me.y, true);
+
+    if (S.phase === 'countdown') {
+      const n = Math.ceil(Math.max(0, cdMs - (now - cdAt)) / 1000);
+      bigText(n > 0 ? n : 'GO!', 320, '#b3202a');
+    } else if (now - goAt < 1000) bigText('GO!', 320, '#2f8f5b');
+
+    if (me.finished && S.phase === 'racing') {
+      ctx.font = 'bold 32px Georgia'; ctx.textAlign = 'center'; ctx.lineWidth = 6; ctx.strokeStyle = '#fff';
+      const msg = 'You made it! Waiting for the others…';
+      ctx.strokeText(msg, 400, 120); ctx.fillStyle = '#0f3d2e'; ctx.fillText(msg, 400, 120);
+    }
+  }
+
+  // pick what to show: the game, or a message if there's no race for you right now
+  function draw(now) {
+    if (S && course && S.you.inRace && S.phase !== 'lobby') { drawWorld(now); drawHUD(now); return; }
+    ctx.fillStyle = '#0b1a3a'; ctx.fillRect(0, 0, VW, VH);
+    ctx.fillStyle = '#eaf4fb'; ctx.fillRect(0, 380, VW, 220);
+    for (let i = 0; i < 6; i++) pine(60 + i * 140, 372, 2, true);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+    ctx.font = 'bold 44px Georgia'; ctx.fillText('🎁 Present Rush', 400, 150);
+    ctx.font = '22px system-ui';
+    let msg = 'Connecting…';
+    if (S) {
+      if (S.phase === 'lobby') msg = S.you.isHost ? 'You\'re the host. Press "Start race" when everyone is in!' : `Waiting for ${S.host} to start…`;
+      else if (S.phase === 'results') msg = S.you.isHost ? 'Race over! Press "Race again" for another round.' : 'Race over! Waiting for the host…';
+      else msg = 'A race is happening. You\'ll join the next one!';
+    }
+    ctx.fillText(msg, 400, 200);
+    ctx.fillStyle = '#ffd66b'; ctx.font = '18px Georgia';
+    ctx.fillText('Grab as many presents 🎁 as you can on the way down the mountain', 400, 245);
+  }
+
+  // ---------- the side panel (plain HTML) ----------
+  function renderPanel() {
+    if (!S) return;
+    $('phase').textContent = { lobby: '🎄 Lobby', countdown: '🚦 Get ready!', racing: '🏔️ Race!', results: '🏆 Results' }[S.phase];
+    const here = S.players.filter((p) => p.connected).length;
+    $('help').textContent = {
+      lobby: S.you.isHost ? `${here} player${here === 1 ? '' : 's'} here. Start when everyone's in.` : `Waiting for ${S.host} (the host) to start.`,
+      countdown: 'Dots on the line…',
+      racing: S.you.inRace ? '← → to steer. Grab presents, dodge the trees and rocks, and get to the bottom!' : 'You\'ll join the next race.',
+      results: 'Race over! Most presents wins.'
+    }[S.phase];
+
+    const b = $('btns'); b.innerHTML = '';
+    if (S.you.isHost && (S.phase === 'lobby' || S.phase === 'results')) {
+      const go = document.createElement('button');
+      go.textContent = S.phase === 'results' ? 'Race again' : 'Start race';
+      go.disabled = here < S.minPlayers;
+      go.onclick = () => socket.emit('start');
+      b.appendChild(go);
+    }
+    renderBoard();
+  }
+
+  // leaderboard: during the race use live scores, at the end use the final results
+  function renderBoard() {
+    if (!S) return;
+    let rows;
+    if (S.phase === 'results' && S.results)
+      rows = S.results.map((r, i) => ({ name: r.name, sc: r.score, tag: ['🥇', '🥈', '🥉'][i] || '', on: true }));
+    else
+      rows = S.players.map((p) => ({ name: p.name, sc: (live[p.name] || {}).sc ?? p.score, tag: '', on: p.connected }))
+        .sort((a, b) => b.sc - a.sc);
+
+    const el = $('board'); el.innerHTML = '';
+    rows.forEach((r) => {
+      const d = document.createElement('div');
+      d.className = 'row' + (r.name === me.name ? ' you' : '') + (r.on ? '' : ' off');
+      const chip = document.createElement('span'); chip.className = 'chip'; chip.style.background = colOf(r.name);
+      const nm = document.createElement('span'); nm.textContent = `${r.tag} ${r.name}${r.name === me.name ? ' (you)' : ''}`.trim();
+      const sc = document.createElement('span'); sc.className = 'sc'; sc.textContent = `🎁 ${r.sc}`;
+      d.append(chip, nm, sc); el.appendChild(d);
+    });
+  }
+  setInterval(renderBoard, 300);   // refresh scores a few times a second
+
+  // ---------- go! ----------
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;   // dt = seconds since last frame
+    step(dt); draw(now);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
